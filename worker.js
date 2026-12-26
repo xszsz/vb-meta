@@ -1,0 +1,904 @@
+// vb-meta 1.1.0 START
+/**
+ * vb-meta - Cloudflare Worker
+ * ---------------------------
+ * Returns the title and image of any public page, from Cloudflare.
+ * Same contract as the Apps Script version, so the theme can use either:
+ *
+ *   GET  /?url=https://example.com
+ *   GET  /?urls=https://a.com,https://b.com
+ *   POST /   (JSON: {"urls":["..."],"max":4})
+ *   GET  /health   or   GET /?ping=1
+ *
+ * One url:   {ok,title,image,site,source}
+ * Many urls: {ok,results:[...],remaining:[...]}
+ *
+ * Phone-to-desktop sync (Workers KV binding named SYNC - optional):
+ *
+ *   POST  {action:"save",name:"...",data:{...}}  -> {ok,name,id,date,size}
+ *   GET   ?action=list                            -> {ok,files:[...]}
+ *   GET   ?action=restore&id=...                  -> {ok,data}
+ *
+ * Setup: Workers & Pages -> Create Worker -> paste this file -> Deploy.
+ * Sync needs one extra step: a KV namespace bound as SYNC.
+ * Without that binding metadata works fully; sync returns a clear error.
+ * No npm, no build. The free plan is enough.
+ */
+
+const VERSION = '1.1.0';
+
+const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36';
+const MAX_CHARS = 300000;        // first part of the page only: head tags
+const IMG_SCAN_LIMIT = 60;       // do not scan every image
+const CACHE_SECONDS = 21600;     // 6 hours
+const BATCH_DEFAULT = 4;
+const BATCH_MAX = 8;
+const CONCURRENCY = 4;           // Cloudflare: max 6 open connections
+const FETCH_TIMEOUT_MS = 8000;
+const PER_IP_PER_MIN = 60;
+const DAILY_CAP = 20000;
+
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Max-Age': '86400',
+};
+
+// Challenge pages. The Arabic phrases are written as \u escapes so that
+// the whole file stays plain ASCII for a phone editor.
+const CHALLENGE = new RegExp([
+  'just a moment', 'attention required', 'access denied', 'are you a robot',
+  'checking your browser', 'enable javascript and cookies',
+  '\u062a\u0645 \u0631\u0641\u0636 \u0627\u0644\u0648\u0635\u0648\u0644',
+  '\u0627\u0644\u0648\u0635\u0648\u0644 \u0645\u0631\u0641\u0648\u0636',
+  'cloudflare'
+].join('|'), 'i');
+
+/* ---------------- counters inside the isolate ---------------- */
+const ipHits = new Map();
+let dayKey = utcDay();
+let dailyUsed = 0;
+const stats = { requests: 0, fetches: 0, cacheHits: 0, blocked: 0, errors: 0 };
+
+function utcDay() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function rollDay() {
+  const d = utcDay();
+  if (d !== dayKey) {
+    dayKey = d; dailyUsed = 0; stats.fetches = 0; stats.cacheHits = 0;
+    stats.blocked = 0;
+  }
+}
+
+function allowIp(ip) {
+  const now = Date.now();
+  const rec = ipHits.get(ip);
+  if (!rec || now - rec.start > 60000) {
+    ipHits.set(ip, { start: now, n: 1 });
+    if (ipHits.size > 5000) {
+      for (const [k, v] of ipHits) { if (now - v.start > 120000) ipHits.delete(k); }
+    }
+    return true;
+  }
+  rec.n += 1;
+  return rec.n <= PER_IP_PER_MIN;
+}
+
+/* ---------------- responses ---------------- */
+function json(obj, status) {
+  return new Response(JSON.stringify(obj), {
+    status: status || 200,
+    headers: {
+      ...CORS,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Worker': 'vb-meta/' + VERSION,
+    },
+  });
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    try {
+      return await handle(request, env, ctx);
+    } catch (err) {
+      stats.errors += 1;
+      const msg = 'internal error: ' + String(err).slice(0, 120);
+      return json({ ok: false, error: msg }, 500);
+    }
+  },
+};
+
+async function handle(request, env, ctx) {
+  rollDay();
+  stats.requests += 1;
+
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS });
+  }
+
+  const url = new URL(request.url);
+
+  if (url.pathname === '/health' || url.searchParams.get('ping') === '1') {
+    return json({
+      ok: true,
+      worker: 'vb-meta',
+      version: VERSION,
+      sync: !!(env && env.SYNC),
+      today: {
+        day: dayKey,
+        requests: stats.requests,
+        fetches: stats.fetches,
+        cacheHits: stats.cacheHits,
+        blocked: stats.blocked,
+        dailyCap: DAILY_CAP
+      },
+      limits: {
+        perIpPerMinute: PER_IP_PER_MIN,
+        batchDefault: BATCH_DEFAULT,
+        batchMax: BATCH_MAX,
+        cacheSeconds: CACHE_SECONDS
+      }
+    });
+  }
+
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  if (!allowIp(ip)) {
+    stats.blocked += 1;
+    return json({ ok: false, error: 'too many requests, wait a minute' }, 429);
+  }
+
+  const payload = await readPayload(request, url);
+  const action = String(url.searchParams.get('action') || payload.action || '').toLowerCase();
+
+  /* sync does not use the fetch budget, so it runs before the daily cap */
+  if (action === 'save' || action === 'list' || action === 'restore') {
+    return handleSync(action, request, url, payload, env);
+  }
+
+  if (dailyUsed >= DAILY_CAP) {
+    stats.blocked += 1;
+    const msg = 'this account reached its daily limit, try another one';
+    return json({ ok: false, error: msg, cap: DAILY_CAP }, 429);
+  }
+
+  if (url.pathname === '/yt' || url.searchParams.get('action') === 'yt') {
+    const target = url.searchParams.get('url') || url.searchParams.get('v') || '';
+    if (!target) return json({ ok: false, error: 'no video url' }, 400);
+    return json(await ytInfo(target, ctx));
+  }
+
+  const urls = normalizeUrls(payload);
+  if (!urls.length) {
+    return json({ ok: false, error: 'no url' }, 400);
+  }
+
+  let max = Number(payload.max || payload.limit || BATCH_DEFAULT);
+  if (!(max > 0)) max = BATCH_DEFAULT;
+  if (max > BATCH_MAX) max = BATCH_MAX;
+
+  const slice = urls.slice(0, max);
+  const remaining = urls.slice(max);
+
+  const results = await runPool(slice, CONCURRENCY, (u) => getMeta(u, ctx));
+
+  if (urls.length === 1) {
+    const one = results[0] || { ok: false, error: 'no result' };
+    one.url = urls[0];
+    one.remaining = remaining;
+    return json(one, one.ok ? 200 : 200);
+  }
+
+  return json({
+    ok: true,
+    count: results.length,
+    results: results.map((r, i) => Object.assign({ url: slice[i] }, r)),
+    remaining
+  });
+}
+
+async function readPayload(request, url) {
+  const out = {};
+  if (request.method === 'GET' || request.method === 'HEAD') {
+    const u = url.searchParams.get('url');
+    const us = url.searchParams.get('urls');
+    if (u) out.url = u;
+    if (us) out.urls = us.split(/[\s,]+/).filter(Boolean);
+    const m = url.searchParams.get('max');
+    if (m) out.max = m;
+    const a = url.searchParams.get('action');
+    if (a) out.action = a;
+    const idq = url.searchParams.get('id');
+    if (idq) out.id = idq;
+    return out;
+  }
+  let raw = '';
+  try { raw = await request.text(); } catch (e) { raw = ''; }
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch (e) {
+      out.urls = raw.split(/[\s,]+/).filter(Boolean);
+    }
+  }
+  return out;
+}
+
+function normalizeUrls(payload) {
+  const list = [];
+  if (Array.isArray(payload.urls)) list.push(...payload.urls);
+  else if (typeof payload.urls === 'string') list.push(...payload.urls.split(/[\s,]+/));
+  if (payload.url) list.unshift(payload.url);
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const u = String(item || '').trim();
+    if (!u) continue;
+    const k = u.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(u);
+  }
+  return out;
+}
+
+async function runPool(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      out[i] = await fn(items[i], i);
+    }
+  }
+  const workers = [];
+  for (let i = 0; i < Math.min(limit, items.length); i++) workers.push(worker());
+  await Promise.all(workers);
+  return out;
+}
+
+/* ---------------- fetching and caching ---------------- */
+async function getMeta(url, ctx) {
+  const clean = String(url || '').trim();
+  if (!/^https?:\/\//i.test(clean)) return { ok: false, error: 'invalid url' };
+  if (!urlAllowed(clean)) return { ok: false, error: 'url not allowed' };
+
+  const cache = caches.default;
+  const key = new Request('https://vb-meta.internal/cache?u=' +
+    encodeURIComponent(clean.toLowerCase()));
+
+  try {
+    const hit = await cache.match(key);
+    if (hit) {
+      const data = await hit.json();
+      stats.cacheHits += 1;
+      data.cached = true;
+      return data;
+    }
+  } catch (e) {}
+
+  if (dailyUsed >= DAILY_CAP) {
+    const msg = 'this account reached its daily limit.';
+    return { ok: false, error: msg, cap: DAILY_CAP };
+  }
+  dailyUsed += 1;
+  stats.fetches += 1;
+
+  let res;
+  try {
+    res = await fetch(clean, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: {
+        'User-Agent': UA,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'ar,en;q=0.8',
+      },
+    });
+  } catch (err) {
+    const why = err && err.name === 'TimeoutError' ? 'timeout' : String(err);
+    return { ok: false, error: 'fetch failed: ' + why.slice(0, 120) };
+  }
+
+  const code = res.status;
+  let html = '';
+  try {
+    html = await readCapped(res, MAX_CHARS);
+  } catch (e) {
+    html = '';
+  }
+
+  const parsed = parseMeta(html, clean);
+  parsed.code = code;
+
+  if (!parsed.image && (code >= 400 || CHALLENGE.test(parsed.title))) {
+    const msg = 'site blocks automated fetch (HTTP ' + code + ')';
+    return { ok: false, title: '', image: '', site: '', source: '', code,
+      error: msg };
+  }
+  if (!parsed.title && !parsed.image) {
+    const msg = code >= 400
+      ? 'site refused the request (HTTP ' + code + ')'
+      : 'no title or image on the page';
+    return { ok: false, title: '', image: '', site: '', source: '', code,
+      error: msg };
+  }
+
+  parsed.ok = true;
+
+  try {
+    const body = JSON.stringify(parsed);
+    const stored = new Response(body, {
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'public, max-age=' + CACHE_SECONDS,
+      },
+    });
+    if (ctx && ctx.waitUntil) ctx.waitUntil(cache.put(key, stored));
+    else await cache.put(key, stored);
+  } catch (e) {}
+
+  return parsed;
+}
+
+async function readCapped(res, limit) {
+  const type = (res.headers.get('content-type') || '').toLowerCase();
+  if (type && !/text\/html|application\/xhtml|text\/plain|application\/xml|text\/xml/.test(type)) {
+    return '';
+  }
+  if (!res.body) return (await res.text()).slice(0, limit);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let out = '';
+  let bytes = 0;
+  while (bytes < limit * 2) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.length;
+    out += decoder.decode(value, { stream: true });
+    if (out.length >= limit) break;
+  }
+  try { await reader.cancel(); } catch (e) {}
+  out += decoder.decode();
+  return out.slice(0, limit);
+}
+
+/* ---------------- guards ---------------- */
+function urlAllowed(u) {
+  const m = String(u).match(/^https?:\/\/([^/?#]+)/i);
+  if (!m) return false;
+  let host = m[1].toLowerCase();
+  if (host.indexOf('@') !== -1) return false;
+  host = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || /\.local$/.test(host)
+    || /\.internal$/.test(host)) return false;
+  if (host.indexOf(':') !== -1) return false;
+  const ip = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ip) {
+    const a = +ip[1], b = +ip[2];
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+    if (a >= 224) return false;
+    return true;
+  }
+  return host.indexOf('.') !== -1;
+}
+
+
+/* ---------------- youtube video info ---------------- */
+function ytIdOf(u) {
+  const ytSrc = '(?:youtube\\.com\\/(?:watch\\?(?:.*&)?v=|embed\\/shorts\\/'
+    + '|live\\/|v\\/)|youtu\\.be\\/)([A-Za-z0-9_-]{6,})';
+  const m = String(u || '').match(new RegExp(ytSrc));
+  return m ? m[1] : '';
+}
+
+async function ytInfo(input, ctx) {
+  const id = ytIdOf(input);
+  if (!id) return { ok: false, error: 'not a youtube url' };
+
+  const cache = caches.default;
+  const key = new Request('https://vb-meta.internal/yt?u=' + id);
+  try {
+    const hit = await cache.match(key);
+    if (hit) { const d = await hit.json(); d.cached = true; return d; }
+  } catch (e) {}
+
+  const out = { ok: false, id, title: '', channel: '', thumbnail: '',
+    duration: 0, views: 0, description: '', partial: true };
+
+  // oEmbed: title, channel, thumbnail. Reliable, needs no key.
+  try {
+    const oe = 'https://www.youtube.com/oembed?url='
+      + encodeURIComponent('https://www.youtube.com/watch?v=' + id)
+      + '&format=json';
+    const r = await fetch(oe, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: { 'Accept': 'application/json' },
+    });
+    if (r.ok) {
+      const j = await r.json();
+      out.title = String(j.title || '');
+      out.channel = String(j.author_name || '');
+      out.thumbnail = String(j.thumbnail_url || 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg');
+      out.ok = !!out.title;
+    }
+  } catch (e) {}
+
+  // description, duration, views: best effort from the watch page.
+  try {
+    const r = await fetch('https://www.youtube.com/watch?v=' + id + '&hl=ar', {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: { 'User-Agent': UA, 'Accept-Language': 'ar,en;q=0.8' },
+    });
+    if (r.ok) {
+      const html = await readCapped(r, 250000);
+      const dur = /"lengthSeconds":"(\d+)"/.exec(html);
+      const views = /"viewCount":"(\d+)"/.exec(html);
+      const desc = /"shortDescription":"((?:[^"\\]|\\.){0,4000})"/.exec(html);
+      if (dur) { out.duration = Number(dur[1]) || 0; out.partial = false; }
+      if (views) out.views = Number(views[1]) || 0;
+      if (desc) {
+        try { out.description = JSON.parse('"' + desc[1] + '"').slice(0, 1200); }
+        catch (e) { out.description = desc[1].slice(0, 1200); }
+      }
+      out.ok = out.ok || !!(out.title || out.duration);
+    }
+  } catch (e) {}
+
+  if (!out.title && !out.thumbnail) {
+    out.thumbnail = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
+  }
+
+  if (out.ok) {
+    try {
+      const stored = new Response(JSON.stringify(out), {
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'public, max-age=' + CACHE_SECONDS
+        }
+      });
+      if (ctx && ctx.waitUntil) ctx.waitUntil(cache.put(key, stored));
+    } catch (e) {}
+  }
+  return out;
+}
+
+/* ---------------- extraction ---------------- */
+function parseMeta(html, baseUrl) {
+  const out = { ok: false, title: '', image: '', site: '', source: '' };
+  if (!html) return out;
+
+  const head = html.slice(0, Math.min(html.length, 160000));
+  const metas = metaMap(head);
+  const nodes = ldNodes(jsonLdAll(html));
+
+  let title = firstOf([
+    metas['og:title'],
+    metas['twitter:title'],
+    ldTitle(nodes),
+    pageTitle(head)
+  ]);
+
+  let img = '';
+  let imgSource = '';
+  const candidates = [
+    ['og:image', metas['og:image']],
+    ['og:image:secure_url', metas['og:image:secure_url']],
+    ['twitter:image', metas['twitter:image']],
+    ['twitter:image:src', metas['twitter:image:src']],
+    ['json-ld', ldImage(nodes)],
+    ['image_src', imageSrcLink(head)],
+    ['img', firstBigImg(html)]
+  ];
+  for (const [src, value] of candidates) {
+    const v = resolveUrl(value, baseUrl);
+    if (v && !/^data:/i.test(v)) { img = v; imgSource = src; break; }
+  }
+
+  const site = firstOf([
+    metas['og:site_name'],
+    (metas['twitter:site'] || '').replace(/^@/, ''),
+    hostLabel(baseUrl)
+  ]);
+
+  title = cleanText(title);
+  const siteText = cleanText(site);
+  title = stripSiteSuffix(title, siteText, hostLabel(baseUrl));
+  if (title.length > 200) title = title.slice(0, 200).trim();
+
+  out.title = title;
+  out.image = img;
+  out.site = siteText;
+  out.source = imgSource;
+  return out;
+}
+
+function metaMap(html) {
+  const map = {};
+  const re = /<meta\b[^>]*>/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    const tag = m[0];
+    const key = attrOf(tag, 'property') || attrOf(tag, 'name') || attrOf(tag, 'itemprop');
+    const val = attrOf(tag, 'content');
+    if (!key || !val) continue;
+    const k = key.toLowerCase().replace(/\s+/g, '');
+    if (!map[k]) map[k] = val;
+  }
+  return map;
+}
+
+function attrOf(tag, name) {
+  const re = new RegExp('\\b' + name + '\\s*=\\s*("([^"]*)"|\'([^\']*)\'|([^\\s>]+))', 'i');
+  const m = re.exec(tag);
+  if (!m) return '';
+  if (m[2] !== undefined) return m[2];
+  if (m[3] !== undefined) return m[3];
+  return m[4] || '';
+}
+
+function jsonLdAll(html) {
+  const out = [];
+  const ldSrc = '<script\\b[^>]*type\\s*=\\s*["\']?application\\/ld\\+json["\']?'
+    + '[^>]*>([\\s\\S]*?)<\\/script>';
+  const re = new RegExp(ldSrc, 'gi');
+  let m;
+  while ((m = re.exec(html))) {
+    const raw = m[1].replace(/^\s*<!\[CDATA\[/, '').replace(/\]\]>\s*$/, '').trim();
+    if (!raw) continue;
+    try {
+      out.push(JSON.parse(raw));
+    } catch (e) {
+      try {
+        out.push(JSON.parse('[' + raw.replace(/}\s*{/g, '},{') + ']'));
+      } catch (e2) {}
+    }
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+function ldNodes(list) {
+  const nodes = [];
+  (function walk(x, depth) {
+    if (!x || depth > 6) return;
+    if (Array.isArray(x)) { for (const item of x) walk(item, depth + 1); return; }
+    if (typeof x !== 'object') return;
+    nodes.push(x);
+    if (x['@graph']) walk(x['@graph'], depth + 1);
+    if (x.mainEntity) walk(x.mainEntity, depth + 1);
+    if (x.itemListElement) walk(x.itemListElement, depth + 1);
+  })(list, 0);
+  return nodes;
+}
+
+function ldTypes(n) {
+  const t = n['@type'];
+  if (!t) return [];
+  if (typeof t === 'string') return [t.toLowerCase()];
+  return t.map((x) => String(x).toLowerCase());
+}
+
+function ldTitle(nodes) {
+  const want = ['article', 'newsarticle', 'blogposting', 'videoobject',
+    'webpage', 'reportagenewsarticle'];
+  for (const w of want) {
+    for (const n of nodes) {
+      if (ldTypes(n).indexOf(w) !== -1) {
+        const v = n.headline || n.name;
+        if (v) return v;
+      }
+    }
+  }
+  for (const n of nodes) if (n.headline) return n.headline;
+  return '';
+}
+
+function ldImage(nodes) {
+  const want = ['article', 'newsarticle', 'blogposting', 'videoobject', 'webpage'];
+  for (const w of want) {
+    for (const n of nodes) {
+      if (ldTypes(n).indexOf(w) === -1) continue;
+      const v = imageFrom(n.image || n.thumbnailUrl);
+      if (v) return v;
+    }
+  }
+  for (const n of nodes) {
+    const v = imageFrom(n.image || n.thumbnailUrl);
+    if (v) return v;
+  }
+  return '';
+}
+
+function imageFrom(v) {
+  if (!v) return '';
+  if (typeof v === 'string') return v;
+  if (Array.isArray(v)) {
+    for (const item of v) { const x = imageFrom(item); if (x) return x; }
+    return '';
+  }
+  if (typeof v === 'object') return v.url || v.contentUrl || v['@id'] || '';
+  return '';
+}
+
+function imageSrcLink(html) {
+  const re = /<link\b[^>]*>/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    const rel = (attrOf(m[0], 'rel') || '').toLowerCase();
+    if (rel === 'image_src') {
+      const href = attrOf(m[0], 'href');
+      if (href) return href;
+    }
+  }
+  return '';
+}
+
+function pageTitle(html) {
+  const m = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  return m ? m[1] : '';
+}
+
+function firstBigImg(html) {
+  const re = /<img\b[^>]*>/gi;
+  let m;
+  let fallback = '';
+  let seen = 0;
+  while ((m = re.exec(html)) && seen < IMG_SCAN_LIMIT) {
+    seen += 1;
+    const tag = m[0];
+    const src = attrOf(tag, 'src') || attrOf(tag, 'data-src')
+      || attrOf(tag, 'data-original') || srcFromSet(attrOf(tag, 'srcset'));
+    if (!src || /^data:/i.test(src) || /\.svg(\?|$)/i.test(src)) continue;
+    if (/sprite|pixel|blank|1x1|avatar|icon|logo/i.test(src)) continue;
+    const w = parseInt(attrOf(tag, 'width'), 10) || 0;
+    const h = parseInt(attrOf(tag, 'height'), 10) || 0;
+    if (w >= 300 || h >= 200) return src;
+    if (!fallback) fallback = src;
+  }
+  return fallback;
+}
+
+function srcFromSet(set) {
+  if (!set) return '';
+  let best = '';
+  let bestW = -1;
+  for (const part of String(set).split(',')) {
+    const bits = part.trim().split(/\s+/);
+    const url = bits[0] || '';
+    const w = parseInt((bits[1] || '').replace(/[^\d]/g, ''), 10) || 0;
+    if (url && w >= bestW) { best = url; bestW = w; }
+  }
+  return best;
+}
+
+function firstOf(list) {
+  for (const v of list) {
+    if (v === null || v === undefined) continue;
+    if (typeof v === 'string' && v.trim()) return v.trim();
+    if (typeof v !== 'string') return v;
+  }
+  return '';
+}
+
+function cleanText(s) {
+  if (!s) return '';
+  return decodeEntities(String(s))
+    .replace(/[\u200b-\u200f\u202a-\u202e\ufeff]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function decodeEntities(s) {
+  if (!s) return '';
+  return String(s)
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => codePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => codePoint(parseInt(d, 10)))
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&hellip;/g, '\u2026')
+    .replace(/&mdash;/g, '\u2014')
+    .replace(/&ndash;/g, '\u2013')
+    .replace(/&amp;/g, '&');
+}
+
+function codePoint(n) {
+  try { return String.fromCodePoint(n); } catch (e) { return ''; }
+}
+
+function resolveUrl(u, base) {
+  u = String(u || '').trim().replace(/&amp;/g, '&');
+  if (!u || /^data:/i.test(u) || /^javascript:/i.test(u)) return '';
+  if (/^https?:\/\//i.test(u)) return u;
+  if (/^\/\//.test(u)) return (/^https:/i.test(base) ? 'https:' : 'http:') + u;
+
+  const m = String(base).match(/^(https?:\/\/[^/?#]+)([^?#]*)/i);
+  const origin = m ? m[1] : '';
+  const path = m ? m[2] : '/';
+  if (!origin) return '';
+  if (u.charAt(0) === '/') return origin + u;
+  if (u.charAt(0) === '?') return origin + path + u;
+  if (u.charAt(0) === '#') return '';
+
+  const dir = path.replace(/[^/]*$/, '');
+  const stack = [];
+  for (const p of (dir + u).split('/')) {
+    if (p === '..') { if (stack.length) stack.pop(); }
+    else if (p !== '.' && p !== '') stack.push(p);
+  }
+  return origin + '/' + stack.join('/');
+}
+
+function hostLabel(u) {
+  const m = String(u).match(/^https?:\/\/([^/?#:]+)/i);
+  if (!m) return '';
+  return m[1].toLowerCase().replace(/^www\./, '');
+}
+
+function stripSiteSuffix(title, site, host) {
+  const t = String(title || '').trim();
+  if (!t) return '';
+  const cands = [];
+  if (site) cands.push(site);
+  if (host) {
+    cands.push(host);
+    const label = host.split('.')[0];
+    if (label && label.length > 2) cands.push(label);
+  }
+  for (const raw of cands) {
+    const s = String(raw).replace(/^www\./i, '').trim();
+    if (!s || s.length < 2) continue;
+    const esc = s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const sepSrc = '\\s*[|\\-\u2013\u2014:\u2022\u00b7\u00bb\u00ab]\\s*';
+  const re = new RegExp(sepSrc + esc + '\\s*$', 'i');
+    if (re.test(t)) {
+      const cut = t.replace(re, '').trim();
+      if (cut.length >= 8) return cut;
+    }
+  }
+  return t;
+}
+
+
+/* =====================================================================
+   Sync between phone and desktop - Workers KV, binding named SYNC.
+   ---------------------------------------------------------------------
+   save     POST  {action:"save",name:"...",data:{...}}  -> {ok,name,id,...}
+   list     GET   ?action=list                            -> {ok,files:[...]}
+   restore  GET   ?action=restore&id=...                  -> {ok,data}
+   Without the binding all three return {ok:false,code:"NO_SYNC"}
+   and metadata keeps working.
+   ===================================================================== */
+
+const SYNC_PREFIX = 'f:';
+const SYNC_MAX_BYTES = 20 * 1024 * 1024;  // KV free plan allows 25 MiB
+const SYNC_MAX_NAME = 160;
+const SYNC_PAGE = 1000;
+const SYNC_PAGES_MAX = 6;                 // at most 6000 files listed
+
+function syncOff() {
+  return json({
+    ok: false,
+    code: 'NO_SYNC',
+    error: 'sync is off: no KV namespace is bound as SYNC. Add the binding'
+      + ' in the worker settings and deploy again. Metadata still works.'
+  }, 200);
+}
+
+function syncId(v) {
+  return String(v == null ? '' : v).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+}
+
+function syncNewId() {
+  try { return crypto.randomUUID().replace(/-/g, '').slice(0, 12); }
+  catch (e) { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+}
+
+async function handleSync(action, request, url, payload, env) {
+  const kv = env ? env.SYNC : null;
+  if (!kv || typeof kv.get !== 'function' || typeof kv.put !== 'function') {
+    return syncOff();
+  }
+  /* Optional lock: if you add a variable named SYNC_KEY in the worker
+     settings, sync then needs ?key=... or the x-sync-key header.
+     Without it the endpoint stays open. */
+  const want = env.SYNC_KEY ? String(env.SYNC_KEY) : '';
+  if (want) {
+    const got = url.searchParams.get('key') || request.headers.get('x-sync-key') || '';
+    if (got !== want) {
+      return json({ ok: false, code: 'BAD_KEY', error: 'wrong sync key' }, 403);
+    }
+  }
+  try {
+    if (action === 'list') return await syncList(kv);
+    if (action === 'restore') return await syncRestore(kv, url, payload);
+    return await syncSave(kv, payload);
+  } catch (err) {
+    stats.errors += 1;
+    const msg = 'sync failed: ' + String(err).slice(0, 120);
+    return json({ ok: false, code: 'SYNC_FAIL', error: msg }, 500);
+  }
+}
+
+async function syncSave(kv, payload) {
+  const name = String(payload.name || '').replace(/\s+/g, ' ').trim()
+    .slice(0, SYNC_MAX_NAME) || 'copy';
+  let data = payload.data;
+  if (typeof data === 'string') {
+    try { data = JSON.parse(data); } catch (e) { /* keep it as a string */ }
+  }
+  if (data === undefined || data === null) {
+    return json({ ok: false, code: 'EMPTY', error: 'no data in request' }, 400);
+  }
+  let dataJson;
+  try { dataJson = JSON.stringify(data); }
+  catch (e) {
+    return json({ ok: false, code: 'BAD_DATA', error: 'data not storable' }, 400);
+  }
+  const size = new TextEncoder().encode(dataJson).length;
+  if (size > SYNC_MAX_BYTES) {
+    return json({ ok: false, code: 'TOO_BIG', error: 'file over 20 MB' }, 413);
+  }
+  const id = syncId(payload.id) || syncNewId();
+  const date = new Date().toISOString();
+  const rec = { id, name, date, size, data };
+  try {
+    await kv.put(SYNC_PREFIX + id, JSON.stringify(rec), { metadata: { name, date, size } });
+  } catch (e) {
+    const msg = 'storage write failed: ' + String(e).slice(0, 120);
+    return json({ ok: false, code: 'PUT_FAIL', error: msg }, 500);
+  }
+  return json({ ok: true, name, id, date, size });
+}
+
+async function syncList(kv) {
+  const files = [];
+  let cursor;
+  let pages = 0;
+  do {
+    const page = await kv.list({ prefix: SYNC_PREFIX, cursor, limit: SYNC_PAGE });
+    for (const k of page.keys) {
+      const m = k.metadata || {};
+      files.push({
+        id: k.name.slice(SYNC_PREFIX.length),
+        name: m.name || '',
+        date: m.date || '',
+        size: m.size || 0
+      });
+    }
+    cursor = page.list_complete ? null : page.cursor;
+    pages += 1;
+  } while (cursor && pages < SYNC_PAGES_MAX);
+  files.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  return json({ ok: true, count: files.length, files });
+}
+
+async function syncRestore(kv, url, payload) {
+  const id = syncId(url.searchParams.get('id') || payload.id);
+  if (!id) return json({ ok: false, code: 'NO_ID', error: 'no file id' }, 400);
+  const raw = await kv.get(SYNC_PREFIX + id);
+  if (!raw) {
+    return json({ ok: false, code: 'NOT_FOUND', error: 'file not found' }, 404);
+  }
+  let rec;
+  try { rec = JSON.parse(raw); }
+  catch (e) {
+    return json({ ok: false, code: 'CORRUPT', error: 'file unreadable' }, 500);
+  }
+  return json({ ok: true, id, name: rec.name || '', date: rec.date || '',
+    size: rec.size || 0, data: rec.data });
+}
+// vb-meta 1.1.0 END
