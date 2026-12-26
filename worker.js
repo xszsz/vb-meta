@@ -1,4 +1,4 @@
-// vb-meta 1.1.0 START
+// vb-meta 1.1.1 START
 /**
  * vb-meta - Cloudflare Worker
  * ---------------------------
@@ -25,7 +25,7 @@
  * No npm, no build. The free plan is enough.
  */
 
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 
 const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36';
@@ -349,7 +349,8 @@ async function getMeta(url, ctx) {
 
 async function readCapped(res, limit) {
   const type = (res.headers.get('content-type') || '').toLowerCase();
-  if (type && !/text\/html|application\/xhtml|text\/plain|application\/xml|text\/xml/.test(type)) {
+  const okType = /text\/html|application\/xhtml|application\/json|text\/plain/;
+  if (type && !okType.test(type) && !/application\/xml|text\/xml/.test(type)) {
     return '';
   }
   if (!res.body) return (await res.text()).slice(0, limit);
@@ -402,19 +403,61 @@ function ytIdOf(u) {
   return m ? m[1] : '';
 }
 
+const YT_CLIENT = '2.20241201.01.00';
+const YT_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
+const YT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+
+async function ytPlayerJson(id) {
+  const body = JSON.stringify({
+    context: { client: { clientName: 'WEB', clientVersion: YT_CLIENT, hl: 'ar', gl: 'MA' } },
+    videoId: id,
+  });
+  const r = await fetch('https://www.youtube.com/youtubei/v1/player?key=' + YT_KEY +
+    '&prettyPrint=false', {
+    method: 'POST',
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    headers: { 'Content-Type': 'application/json', 'User-Agent': YT_UA },
+    body,
+  });
+  if (!r.ok) return null;
+  const j = await r.json().catch(function () { return null; });
+  if (!j) return null;
+  return { vd: j.videoDetails || null,
+    play: (j.playabilityStatus && j.playabilityStatus.status) || '' };
+}
+
+async function ytPageText(id) {
+  const head = { 'User-Agent': YT_UA, 'Accept-Language': 'ar,en;q=0.8',
+    'x-youtube-client-name': '1', 'x-youtube-client-version': YT_CLIENT,
+    'Cookie': 'CONSENT=YES+1; SOCS=CAI' };
+  const r = await fetch('https://www.youtube.com/watch?v=' + id + '&pbj=1&hl=ar', {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), headers: head,
+  });
+  if (r.ok) {
+    const raw = await readCapped(r, 250000);
+    if (/"lengthSeconds":"\d+"/.test(raw)) return raw;
+  }
+  const r2 = await fetch('https://www.youtube.com/watch?v=' + id + '&hl=ar', {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), headers: head,
+  });
+  if (!r2.ok) return '';
+  return await readCapped(r2, 1200000);
+}
+
 async function ytInfo(input, ctx) {
   const id = ytIdOf(input);
   if (!id) return { ok: false, error: 'not a youtube url' };
 
   const cache = caches.default;
-  const key = new Request('https://vb-meta.internal/yt?u=' + id);
+  const key = new Request('https://vb-meta.internal/yt2?u=' + id);
   try {
     const hit = await cache.match(key);
     if (hit) { const d = await hit.json(); d.cached = true; return d; }
   } catch (e) {}
 
   const out = { ok: false, id, title: '', channel: '', thumbnail: '',
-    duration: 0, views: 0, description: '', partial: true };
+    duration: 0, views: 0, description: '', partial: true, src: '', gate: '' };
 
   // oEmbed: title, channel, thumbnail. Reliable, needs no key.
   try {
@@ -434,26 +477,38 @@ async function ytInfo(input, ctx) {
     }
   } catch (e) {}
 
-  // description, duration, views: best effort from the watch page.
+  // duration, views, description: player JSON first (small), then the page.
   try {
-    const r = await fetch('https://www.youtube.com/watch?v=' + id + '&hl=ar', {
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      headers: { 'User-Agent': UA, 'Accept-Language': 'ar,en;q=0.8' },
-    });
-    if (r.ok) {
-      const html = await readCapped(r, 250000);
-      const dur = /"lengthSeconds":"(\d+)"/.exec(html);
-      const views = /"viewCount":"(\d+)"/.exec(html);
-      const desc = /"shortDescription":"((?:[^"\\]|\\.){0,4000})"/.exec(html);
-      if (dur) { out.duration = Number(dur[1]) || 0; out.partial = false; }
-      if (views) out.views = Number(views[1]) || 0;
-      if (desc) {
-        try { out.description = JSON.parse('"' + desc[1] + '"').slice(0, 1200); }
-        catch (e) { out.description = desc[1].slice(0, 1200); }
-      }
-      out.ok = out.ok || !!(out.title || out.duration);
+    const pj = await ytPlayerJson(id);
+    const vd = pj && pj.vd;
+    if (pj && pj.play && pj.play !== 'OK') out.gate = pj.play;
+    if (vd) {
+      if (vd.lengthSeconds) out.duration = Number(vd.lengthSeconds) || 0;
+      if (vd.viewCount) out.views = Number(vd.viewCount) || 0;
+      if (vd.shortDescription) out.description = String(vd.shortDescription).slice(0, 1200);
+      if (!out.title && vd.title) out.title = String(vd.title);
+      if (!out.channel && vd.author) out.channel = String(vd.author);
+      if (out.duration) { out.partial = false; out.src = 'player'; }
     }
   } catch (e) {}
+
+  if (!out.duration) {
+    try {
+      const raw = await ytPageText(id);
+      if (raw) {
+        const dur = /"lengthSeconds":"(\d+)"/.exec(raw);
+        const views = /"viewCount":"(\d+)"/.exec(raw);
+        const desc = /"shortDescription":"((?:[^"\\]|\\.){0,4000})"/.exec(raw);
+        if (dur) { out.duration = Number(dur[1]) || 0; out.partial = false; out.src = 'page'; }
+        if (views) out.views = Number(views[1]) || 0;
+        if (desc && !out.description) {
+          try { out.description = JSON.parse('"' + desc[1] + '"').slice(0, 1200); }
+          catch (e) { out.description = desc[1].slice(0, 1200); }
+        }
+        out.ok = out.ok || !!(out.title || out.duration);
+      }
+    } catch (e) {}
+  }
 
   if (!out.title && !out.thumbnail) {
     out.thumbnail = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
@@ -901,4 +956,4 @@ async function syncRestore(kv, url, payload) {
   return json({ ok: true, id, name: rec.name || '', date: rec.date || '',
     size: rec.size || 0, data: rec.data });
 }
-// vb-meta 1.1.0 END
+// vb-meta 1.1.1 END
