@@ -1,4 +1,4 @@
-// vb-meta 1.1.2 START
+// vb-meta 1.1.3 START
 /**
  * vb-meta - Cloudflare Worker
  * ---------------------------
@@ -27,7 +27,7 @@
  * No npm, no build. The free plan is enough.
  */
 
-const VERSION = '1.1.2';
+const VERSION = '1.1.3';
 
 const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36';
@@ -267,6 +267,103 @@ async function runPool(items, limit, fn) {
 }
 
 /* ---------------- fetching and caching ---------------- */
+const UA_DESK = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+const FALLBACK_SECONDS = 1800;   // weaker answers age out faster
+const SOCIAL = new RegExp('^(www\\.)?(facebook\\.com|fb\\.com|m\\.facebook\\.com|'
+  + 'x\\.com|twitter\\.com|instagram\\.com|tiktok\\.com|linkedin\\.com)$', 'i');
+
+function hostOf(u) {
+  try { return new URL(u).hostname.replace(/^www\./, ''); } catch (e) { return ''; }
+}
+
+function favicon(host) {
+  return 'https://www.google.com/s2/favicons?domain=' + encodeURIComponent(host)
+    + '&sz=128';
+}
+
+function browserHeaders() {
+  return {
+    'User-Agent': UA_DESK,
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'ar,en;q=0.8',
+    'Upgrade-Insecure-Requests': '1',
+  };
+}
+
+async function tryPage(url, headers) {
+  try {
+    const r = await fetch(url, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers,
+    });
+    const html = await readCapped(r, MAX_CHARS).catch(function () { return ''; });
+    return { code: r.status, html };
+  } catch (e) { return null; }
+}
+
+async function jinaMeta(url) {
+  try {
+    const r = await fetch('https://r.jina.ai/' + url, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: { 'Accept': 'text/plain' },
+    });
+    if (!r.ok) return null;
+    const txt = (await r.text()).slice(0, 200000);
+    const t = /^Title:\s*(.+)$/m.exec(txt);
+    const img = /!\[[^\]]*\]\((https?:\/\/[^)\s]+?\.(?:jpg|jpeg|png|webp|gif)[^)\s]*)\)/i.exec(txt)
+      || /(https?:\/\/[^\s)"']+\.(?:jpg|jpeg|png|webp|gif))/i.exec(txt);
+    const title = t ? t[1].trim().slice(0, 200) : '';
+    const image = img ? img[1] : '';
+    if (!title && !image) return null;
+    return { ok: true, title, image, site: hostOf(url), source: 'jina' };
+  } catch (e) { return null; }
+}
+
+function socialMeta(url) {
+  const host = hostOf(url);
+  if (!SOCIAL.test(host)) return null;
+  let seg = '';
+  try {
+    const p = new URL(url).pathname.split('/').filter(Boolean);
+    seg = p.length ? decodeURIComponent(p[0]).replace(/^@/, '').slice(0, 40) : '';
+  } catch (e) {}
+  const name = host.split('.').slice(-2, -1)[0] || host;
+  return { ok: true, title: seg ? name + ' / ' + seg : name,
+    image: favicon(host), site: host, source: 'social', fallback: true };
+}
+
+function bareMeta(url) {
+  const host = hostOf(url);
+  return { ok: true, title: host, image: favicon(host), site: host,
+    source: 'fallback', fallback: true };
+}
+
+const JUNK = /^(error|forbidden|attention required|are you a robot|just a moment)/i;
+
+function junkTitle(t) {
+  const v = String(t || '').trim();
+  return !v || v.length < 2 || JUNK.test(v) || CHALLENGE.test(v);
+}
+
+async function ytMeta(url) {
+  const host = hostOf(url);
+  if (!/(^|\.)youtube\.com$|(^|\.)youtu\.be$/.test(host)) return null;
+  const id = ytIdOf(url);
+  if (!id) return null;
+  try {
+    const r = await fetch('https://www.youtube.com/oembed?url='
+      + encodeURIComponent('https://www.youtube.com/watch?v=' + id) + '&format=json',
+    { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), headers: { 'Accept': 'application/json' } });
+    if (!r.ok) return null;
+    const j = await r.json();
+    return { ok: true, title: String(j.title || '').slice(0, 200),
+      image: String(j.thumbnail_url || ''), site: 'youtube.com', source: 'oembed' };
+  } catch (e) { return null; }
+}
+
 async function getMeta(url, ctx) {
   const clean = String(url || '').trim();
   if (!/^https?:\/\//i.test(clean)) return { ok: false, error: 'invalid url' };
@@ -319,28 +416,75 @@ async function getMeta(url, ctx) {
 
   const parsed = parseMeta(html, clean);
   parsed.code = code;
+  if (code >= 400) { parsed.title = ''; parsed.image = ''; parsed.site = ''; }
+  const social = socialMeta(clean);
 
-  if (!parsed.image && (code >= 400 || CHALLENGE.test(parsed.title))) {
-    const msg = 'site blocks automated fetch (HTTP ' + code + ')';
-    return { ok: false, title: '', image: '', site: '', source: '', code,
-      error: msg };
-  }
-  if (!parsed.title && !parsed.image) {
-    const msg = code >= 400
-      ? 'site refused the request (HTTP ' + code + ')'
-      : 'no title or image on the page';
-    return { ok: false, title: '', image: '', site: '', source: '', code,
-      error: msg };
+  /* 1) retry once with browser-like headers */
+  if (!social && (!parsed.title || !parsed.image)) {
+    const r2 = await tryPage(clean, browserHeaders());
+    if (r2) {
+      const p2 = parseMeta(r2.html, clean);
+      if ((p2.title && !parsed.title) || (p2.image && !parsed.image)) {
+        parsed.title = parsed.title || p2.title;
+        parsed.image = parsed.image || p2.image;
+        parsed.site = parsed.site || p2.site;
+        parsed.source = parsed.source || p2.source || 'browser';
+        parsed.code = r2.code;
+      }
+    }
   }
 
+  /* 2) youtube: oEmbed is small and always right */
+  if (!social && /youtu/.test(clean)) {
+    const y = await ytMeta(clean);
+    if (y) {
+      parsed.title = y.title;
+      parsed.image = parsed.image || y.image;
+      parsed.site = y.site;
+      parsed.source = y.source;
+    }
+  }
+
+  /* 3) text-extraction proxy */
+  if (!social && (!parsed.title || !parsed.image)) {
+    const j = await jinaMeta(clean);
+    if (j && !junkTitle(j.title)) {
+      parsed.title = junkTitle(parsed.title) ? j.title : parsed.title;
+      parsed.image = parsed.image || j.image;
+      parsed.site = parsed.site || j.site;
+      parsed.source = parsed.source || j.source;
+    }
+  }
+
+  /* 4) social sites, then 5) bare host: favicon and host name */
+  if (social) { parsed.title = social.title; }
+  if (!parsed.title || !parsed.image) {
+    const f = social || bareMeta(clean);
+    parsed.title = junkTitle(parsed.title) ? f.title : parsed.title;
+    parsed.image = parsed.image || f.image;
+    parsed.site = parsed.site || f.site;
+    parsed.source = parsed.source || f.source;
+    parsed.fallback = true;
+  }
+
+  if (parsed.image === clean) parsed.image = '';
+  if (junkTitle(parsed.title)) {
+    const f = social || bareMeta(clean);
+    parsed.title = f.title;
+    parsed.image = parsed.image || f.image;
+    parsed.source = parsed.source || f.source;
+    parsed.fallback = true;
+  }
   parsed.ok = true;
+  parsed.site = parsed.site || hostOf(clean);
 
   try {
     const body = JSON.stringify(parsed);
+    const ttl = parsed.fallback ? FALLBACK_SECONDS : CACHE_SECONDS;
     const stored = new Response(body, {
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'public, max-age=' + CACHE_SECONDS,
+        'Cache-Control': 'public, max-age=' + ttl,
       },
     });
     if (ctx && ctx.waitUntil) ctx.waitUntil(cache.put(key, stored));
@@ -972,4 +1116,4 @@ async function syncRestore(kv, url, payload) {
   return json({ ok: true, id, name: rec.name || '', date: rec.date || '',
     size: rec.size || 0, data: rec.data });
 }
-// vb-meta 1.1.2 END
+// vb-meta 1.1.3 END
