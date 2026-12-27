@@ -1,4 +1,4 @@
-// vb-meta 1.1.4 START
+// vb-meta 1.1.6 START
 /**
  * vb-meta - Cloudflare Worker
  * ---------------------------
@@ -27,18 +27,19 @@
  * No npm, no build. The free plan is enough.
  */
 
-const VERSION = '1.1.4';
+const VERSION = '1.1.6';
 
 const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36';
 const MAX_CHARS = 300000;        // first part of the page only: head tags
 const IMG_SCAN_LIMIT = 60;       // do not scan every image
 const CACHE_SECONDS = 21600;     // 6 hours
-const BATCH_DEFAULT = 4;
-const BATCH_MAX = 8;
-const CONCURRENCY = 4;           // Cloudflare: max 6 open connections
-const FETCH_TIMEOUT_MS = 8000;
-const PER_IP_PER_MIN = 60;
+const BATCH_DEFAULT = 8;
+const BATCH_MAX = 12;
+const CONCURRENCY = 6;           // Cloudflare: max 6 open connections
+const FETCH_TIMEOUT_MS = 6000;
+const BATCH_BUDGET_MS = 20000;   // hand back what we have, do not fail
+const PER_IP_PER_MIN = 600;
 const DAILY_CAP = 20000;
 
 const CORS = {
@@ -187,21 +188,35 @@ async function handle(request, env, ctx) {
   const slice = urls.slice(0, max);
   const remaining = urls.slice(max);
 
-  const results = await runPool(slice, CONCURRENCY, (u) => getMeta(u, ctx));
-
-  if (urls.length === 1) {
-    const one = results[0] || { ok: false, error: 'no result' };
-    one.url = urls[0];
-    one.remaining = remaining;
-    return json(one, one.ok ? 200 : 200);
+  const deadline = Date.now() + BATCH_BUDGET_MS;
+  const results = await runPool(slice, CONCURRENCY, (u) => getMeta(u, ctx), deadline);
+  const done = [];
+  const skipped = [];
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    if (r && !r.timeout) done.push(Object.assign({ url: slice[i] }, r));
+    else skipped.push(slice[i]);
   }
 
-  return json({
+  if (urls.length === 1) {
+    const raw = results[0];
+    const miss = raw && raw.timeout
+      ? { ok: false, code: 'TIMEOUT', error: 'timeout' }
+      : { ok: false, error: 'no result' };
+    const one = done[0] || miss;
+    one.url = urls[0];
+    one.remaining = remaining;
+    return json(one, 200);
+  }
+
+  const body = {
     ok: true,
-    count: results.length,
-    results: results.map((r, i) => Object.assign({ url: slice[i] }, r)),
-    remaining
-  });
+    count: done.length,
+    results: done,
+    remaining: skipped.concat(remaining)
+  };
+  if (skipped.length) body.partial = true;
+  return json(body);
 }
 
 async function readPayload(request, url) {
@@ -250,13 +265,14 @@ function normalizeUrls(payload) {
   return out;
 }
 
-async function runPool(items, limit, fn) {
+async function runPool(items, limit, fn, deadline) {
   const out = new Array(items.length);
   let next = 0;
   async function worker() {
     while (true) {
       const i = next++;
       if (i >= items.length) return;
+      if (deadline && Date.now() > deadline) return;
       out[i] = await fn(items[i], i);
     }
   }
@@ -423,7 +439,10 @@ async function getMeta(url, ctx) {
       },
     });
   } catch (err) {
-    const why = err && err.name === 'TimeoutError' ? 'timeout' : String(err);
+    if (err && err.name === 'TimeoutError') {
+      return { ok: false, code: 'TIMEOUT', timeout: true, error: 'timeout' };
+    }
+    const why = String(err);
     return { ok: false, error: 'fetch failed: ' + why.slice(0, 120) };
   }
 
@@ -1137,4 +1156,4 @@ async function syncRestore(kv, url, payload) {
   return json({ ok: true, id, name: rec.name || '', date: rec.date || '',
     size: rec.size || 0, data: rec.data });
 }
-// vb-meta 1.1.4 END
+// vb-meta 1.1.6 END
