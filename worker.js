@@ -1,4 +1,4 @@
-// vb-meta 1.1.1 START
+// vb-meta 1.1.2 START
 /**
  * vb-meta - Cloudflare Worker
  * ---------------------------
@@ -18,6 +18,8 @@
  *   POST  {action:"save",name:"...",data:{...}}  -> {ok,name,id,date,size}
  *   GET   ?action=list                            -> {ok,files:[...]}
  *   GET   ?action=restore&id=...                  -> {ok,data}
+ *   GET   ?action=delete&id=...  or POST {action:"delete",id:"..."}
+ *                                                 -> {ok,id}
  *
  * Setup: Workers & Pages -> Create Worker -> paste this file -> Deploy.
  * Sync needs one extra step: a KV namespace bound as SYNC.
@@ -25,7 +27,7 @@
  * No npm, no build. The free plan is enough.
  */
 
-const VERSION = '1.1.1';
+const VERSION = '1.1.2';
 
 const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36';
@@ -156,7 +158,8 @@ async function handle(request, env, ctx) {
   const action = String(url.searchParams.get('action') || payload.action || '').toLowerCase();
 
   /* sync does not use the fetch budget, so it runs before the daily cap */
-  if (action === 'save' || action === 'list' || action === 'restore') {
+  if (action === 'save' || action === 'list' || action === 'restore'
+    || action === 'delete') {
     return handleSync(action, request, url, payload, env);
   }
 
@@ -880,6 +883,7 @@ async function handleSync(action, request, url, payload, env) {
   try {
     if (action === 'list') return await syncList(kv);
     if (action === 'restore') return await syncRestore(kv, url, payload);
+    if (action === 'delete') return await syncDelete(kv, url, payload);
     return await syncSave(kv, payload);
   } catch (err) {
     stats.errors += 1;
@@ -941,6 +945,18 @@ async function syncList(kv) {
   return json({ ok: true, count: files.length, files });
 }
 
+async function syncDelete(kv, url, payload) {
+  if (typeof kv.delete !== 'function') return syncOff();
+  const id = syncId(url.searchParams.get('id') || payload.id);
+  if (!id) return json({ ok: false, code: 'NO_ID', error: 'no file id' }, 400);
+  const raw = await kv.get(SYNC_PREFIX + id);
+  if (!raw) {
+    return json({ ok: false, code: 'NOT_FOUND', error: 'file not found' }, 404);
+  }
+  await kv.delete(SYNC_PREFIX + id);
+  return json({ ok: true, id });
+}
+
 async function syncRestore(kv, url, payload) {
   const id = syncId(url.searchParams.get('id') || payload.id);
   if (!id) return json({ ok: false, code: 'NO_ID', error: 'no file id' }, 400);
@@ -956,4 +972,4 @@ async function syncRestore(kv, url, payload) {
   return json({ ok: true, id, name: rec.name || '', date: rec.date || '',
     size: rec.size || 0, data: rec.data });
 }
-// vb-meta 1.1.1 END
+// vb-meta 1.1.2 END
