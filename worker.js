@@ -1,4 +1,4 @@
-// vb-meta 1.1.6 START
+// vb-meta 1.1.7 START
 /**
  * vb-meta - Cloudflare Worker
  * ---------------------------
@@ -27,7 +27,7 @@
  * No npm, no build. The free plan is enough.
  */
 
-const VERSION = '1.1.6';
+const VERSION = '1.1.7';
 
 const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36';
@@ -91,6 +91,48 @@ function allowIp(ip) {
   return rec.n <= PER_IP_PER_MIN;
 }
 
+/* ---------------- origin gate ---------------- */
+const BLOG = '(com(\\.[a-z]{2})?|co\\.[a-z]{2}|[a-z]{2})';
+const ALLOWED = [
+  new RegExp('^(www\\.)?savedyoutube\\.blogspot\\.' + BLOG + '$', 'i'),
+  new RegExp('^(www\\.)?showvideoyoutube\\.blogspot\\.' + BLOG + '$', 'i'),
+  /^xszsz\.github\.io$/i
+];
+const ANON_PER_MIN = 60;
+const anonHits = new Map();
+
+function originHost(v) {
+  if (!v || v === 'null') return '';
+  try { return new URL(v).hostname.toLowerCase(); } catch (e) { return ''; }
+}
+
+function originGate(request) {
+  const hosts = [];
+  const o = originHost(request.headers.get('Origin'));
+  const r = originHost(request.headers.get('Referer'));
+  if (o) hosts.push(o);
+  if (r && r !== o) hosts.push(r);
+  if (!hosts.length) return 'anon';
+  for (const h of hosts) {
+    for (const re of ALLOWED) { if (re.test(h)) return 'ok'; }
+  }
+  return 'deny';
+}
+
+function allowAnon(ip) {
+  const now = Date.now();
+  const rec = anonHits.get(ip);
+  if (!rec || now - rec.start > 60000) {
+    anonHits.set(ip, { start: now, n: 1 });
+    if (anonHits.size > 5000) {
+      for (const [k, v] of anonHits) { if (now - v.start > 120000) anonHits.delete(k); }
+    }
+    return true;
+  }
+  rec.n += 1;
+  return rec.n <= ANON_PER_MIN;
+}
+
 /* ---------------- responses ---------------- */
 function json(obj, status) {
   return new Response(JSON.stringify(obj), {
@@ -144,6 +186,7 @@ async function handle(request, env, ctx) {
         perIpPerMinute: PER_IP_PER_MIN,
         batchDefault: BATCH_DEFAULT,
         batchMax: BATCH_MAX,
+        anonPerMinute: ANON_PER_MIN,
         cacheSeconds: CACHE_SECONDS
       }
     });
@@ -153,6 +196,20 @@ async function handle(request, env, ctx) {
   if (!allowIp(ip)) {
     stats.blocked += 1;
     return json({ ok: false, error: 'too many requests, wait a minute' }, 429);
+  }
+
+  const gate = originGate(request);
+  if (gate === 'deny') {
+    stats.blocked += 1;
+    return json({
+      ok: false,
+      code: 'ORIGIN',
+      error: 'this worker serves only its owner pages'
+    }, 403);
+  }
+  if (gate === 'anon' && !allowAnon(ip)) {
+    stats.blocked += 1;
+    return json({ ok: false, error: 'too many anonymous requests, wait a minute' }, 429);
   }
 
   const payload = await readPayload(request, url);
@@ -1156,4 +1213,4 @@ async function syncRestore(kv, url, payload) {
   return json({ ok: true, id, name: rec.name || '', date: rec.date || '',
     size: rec.size || 0, data: rec.data });
 }
-// vb-meta 1.1.6 END
+// vb-meta 1.1.7 END
