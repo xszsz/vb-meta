@@ -1,4 +1,4 @@
-// vb-meta 1.1.7 START
+// vb-meta 1.1.8 START
 /**
  * vb-meta - Cloudflare Worker
  * ---------------------------
@@ -27,7 +27,7 @@
  * No npm, no build. The free plan is enough.
  */
 
-const VERSION = '1.1.7';
+const VERSION = '1.1.8';
 
 const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36';
@@ -225,6 +225,14 @@ async function handle(request, env, ctx) {
     stats.blocked += 1;
     const msg = 'this account reached its daily limit, try another one';
     return json({ ok: false, error: msg, cap: DAILY_CAP }, 429);
+  }
+
+  if (url.pathname === '/channel' || action === 'channel') {
+    const q = url.searchParams.get('q') || url.searchParams.get('handle')
+      || url.searchParams.get('id') || url.searchParams.get('url')
+      || payload.q || payload.handle || payload.id || '';
+    if (!q) return json({ ok: false, code: 'BAD_INPUT' }, 400);
+    return json(await ytChannel(q, env));
   }
 
   if (url.pathname === '/yt' || url.searchParams.get('action') === 'yt') {
@@ -687,6 +695,92 @@ async function ytPageText(id) {
   });
   if (!r2.ok) return '';
   return await readCapped(r2, 1200000);
+}
+
+const YT_API = 'https://www.youtube.com/youtubei/v1/';
+const CH_TTL = 2592000;   // 30 days: avatars rarely change
+const CH_CTX = { client: { clientName: 'MWEB', clientVersion: '2.20241201.01.00',
+  hl: 'en', gl: 'US' } };
+
+function chInput(v) {
+  let s = String(v || '').trim();
+  s = s.replace(/^https?:\/\/[^/]+\//i, '');
+  s = s.replace(/^(channel|c|user)\//i, '');
+  s = s.replace(/^@/, '');
+  s = s.replace(/[/?#].*$/, '').trim();
+  return /^[A-Za-z0-9._-]{2,80}$/.test(s) ? s : '';
+}
+
+async function ytPost(path, body, cap) {
+  try {
+    const r = await fetch(YT_API + path + '?key=' + YT_KEY + '&prettyPrint=false', {
+      method: 'POST',
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: { 'Content-Type': 'application/json', 'User-Agent': UA_DESK },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) return { s: r.status, t: '' };
+    return { s: r.status, t: await readCapped(r, cap || 200000) };
+  } catch (e) { return null; }
+}
+
+function chMeta(page) {
+  let at = page.lastIndexOf('"channelMetadataRenderer"');
+  while (at >= 0) {
+    const seg = page.slice(at, at + 9000).replace(/\\\//g, '/');
+    const ext = (/"externalId":"(UC[A-Za-z0-9_-]{22})"/.exec(seg) || [])[1] || '';
+    if (ext) return { seg, ext };
+    at = page.lastIndexOf('"channelMetadataRenderer"', at - 1);
+  }
+  return null;
+}
+
+async function ytChannel(raw, env) {
+  const input = chInput(raw);
+  if (!input) return { ok: false, code: 'BAD_INPUT' };
+  const kv = env && env.SYNC && typeof env.SYNC.get === 'function' ? env.SYNC : null;
+  const key = 'ch:' + input.toLowerCase();
+  if (kv) {
+    try {
+      const hit = await kv.get(key, 'json');
+      if (hit && hit.ok) { hit.cached = true; return hit; }
+    } catch (e) {}
+  }
+  let id = /^UC[A-Za-z0-9_-]{22}$/.test(input) ? input : '';
+  if (!id) {
+    const rv = await ytPost('navigation/resolve_url', {
+      context: CH_CTX, url: 'https://www.youtube.com/@' + input });
+    if (!rv) return { ok: false, code: 'BLOCKED' };
+    const m = /"browseId":"(UC[A-Za-z0-9_-]{22})"/.exec(rv.t);
+    if (!m) {
+      const nf = rv.s === 200 || rv.s === 404;
+      return { ok: false, code: nf ? 'NOT_FOUND' : 'BLOCKED',
+        handle: '@' + input, status: rv.s };
+    }
+    id = m[1];
+  }
+  const page = await ytPost('browse', { context: CH_CTX, browseId: id }, 900000);
+  if (!page) return { ok: false, code: 'BLOCKED', id };
+  if (page.s !== 200) return { ok: false, code: 'BLOCKED', id, status: page.s };
+  const found = chMeta(page.t);
+  if (!found) return { ok: false, code: 'NOT_FOUND', id };
+  const seg = found.seg;
+  const pick = (re) => { const m = re.exec(seg); return m ? m[1] : ''; };
+  const name = pick(/"title":"([^"]{1,120})"/);
+  const van = pick(/"vanityChannelUrl":"([^"]{1,160})"/);
+  const ext = found.ext || id;
+  const avatar = pick(/"avatar":\{"thumbnails":\[\{"url":"([^"]+)"/);
+  const handle = van ? van.replace(/^https?:\/\/[^/]+\//, '') : '@' + input;
+  const out = { ok: true, id: ext, name, handle, avatar, cached: false };
+  if (!avatar) { out.ok = false; out.code = 'NO_AVATAR'; }
+  if (kv) {
+    try {
+      await kv.put(key, JSON.stringify(out), { expirationTtl: CH_TTL });
+      await kv.put('ch:' + ext.toLowerCase(), JSON.stringify(out),
+        { expirationTtl: CH_TTL });
+    } catch (e) {}
+  }
+  return out;
 }
 
 async function ytInfo(input, ctx) {
@@ -1213,4 +1307,4 @@ async function syncRestore(kv, url, payload) {
   return json({ ok: true, id, name: rec.name || '', date: rec.date || '',
     size: rec.size || 0, data: rec.data });
 }
-// vb-meta 1.1.7 END
+// vb-meta 1.1.8 END
