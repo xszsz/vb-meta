@@ -1,4 +1,4 @@
-// vb-meta 1.1.3 START
+// vb-meta 1.1.4 START
 /**
  * vb-meta - Cloudflare Worker
  * ---------------------------
@@ -27,7 +27,7 @@
  * No npm, no build. The free plan is enough.
  */
 
-const VERSION = '1.1.3';
+const VERSION = '1.1.4';
 
 const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36';
@@ -335,17 +335,38 @@ function socialMeta(url) {
     image: favicon(host), site: host, source: 'social', fallback: true };
 }
 
-function bareMeta(url) {
+const REFUSE = new RegExp('\\u062e\\u0637\\u0648\\u0629 \\u0625\\u0636\\u0627\\u0641\\u064a'
+  + '\\u0629|\\u062a\\u062d\\u0642\\u0642|\\u062a\\u0645 \\u0631\\u0641\\u0636'
+  + ' \\u0627\\u0644\\u0648\\u0635\\u0648\\u0644|\\u0627\\u0644\\u0648\\u0635'
+  + '\\u0648\\u0644 \\u0645\\u0631\\u0641\\u0648\\u0636', 'i');
+
+function slugTitle(url) {
+  let path = '';
+  try { path = new URL(url).pathname; } catch (e) { return ''; }
+  const parts = path.split('/').filter(Boolean);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    let seg = parts[i];
+    try { seg = decodeURIComponent(seg); } catch (e) {}
+    seg = seg.replace(/\.(html?|php|aspx?)$/i, '').replace(/[-_]+/g, ' ');
+    seg = seg.replace(/\s+/g, ' ').replace(/\s+\d{3,}$/, '').trim();
+    if (seg.length >= 12 && /[\p{L}]{4,}/u.test(seg)) return seg.slice(0, 160);
+  }
+  return '';
+}
+
+function slugMeta(url) {
   const host = hostOf(url);
-  return { ok: true, title: host, image: favicon(host), site: host,
-    source: 'fallback', fallback: true };
+  const t = slugTitle(url);
+  return { ok: true, title: t || host, image: favicon(host), site: host,
+    source: t ? 'slug' : 'fallback', fallback: true };
 }
 
 const JUNK = /^(error|forbidden|attention required|are you a robot|just a moment)/i;
 
 function junkTitle(t) {
   const v = String(t || '').trim();
-  return !v || v.length < 2 || JUNK.test(v) || CHALLENGE.test(v);
+  return !v || v.length < 2 || JUNK.test(v) || CHALLENGE.test(v)
+    || REFUSE.test(v);
 }
 
 async function ytMeta(url) {
@@ -370,7 +391,7 @@ async function getMeta(url, ctx) {
   if (!urlAllowed(clean)) return { ok: false, error: 'url not allowed' };
 
   const cache = caches.default;
-  const key = new Request('https://vb-meta.internal/cache?u=' +
+  const key = new Request('https://vb-meta.internal/cache?v=' + VERSION + '&u=' +
     encodeURIComponent(clean.toLowerCase()));
 
   try {
@@ -459,7 +480,7 @@ async function getMeta(url, ctx) {
   /* 4) social sites, then 5) bare host: favicon and host name */
   if (social) { parsed.title = social.title; }
   if (!parsed.title || !parsed.image) {
-    const f = social || bareMeta(clean);
+    const f = social || slugMeta(clean);
     parsed.title = junkTitle(parsed.title) ? f.title : parsed.title;
     parsed.image = parsed.image || f.image;
     parsed.site = parsed.site || f.site;
@@ -469,7 +490,7 @@ async function getMeta(url, ctx) {
 
   if (parsed.image === clean) parsed.image = '';
   if (junkTitle(parsed.title)) {
-    const f = social || bareMeta(clean);
+    const f = social || slugMeta(clean);
     parsed.title = f.title;
     parsed.image = parsed.image || f.image;
     parsed.source = parsed.source || f.source;
@@ -597,7 +618,7 @@ async function ytInfo(input, ctx) {
   if (!id) return { ok: false, error: 'not a youtube url' };
 
   const cache = caches.default;
-  const key = new Request('https://vb-meta.internal/yt2?u=' + id);
+  const key = new Request('https://vb-meta.internal/yt?v=' + VERSION + '&u=' + id);
   try {
     const hit = await cache.match(key);
     if (hit) { const d = await hit.json(); d.cached = true; return d; }
@@ -1116,4 +1137,4 @@ async function syncRestore(kv, url, payload) {
   return json({ ok: true, id, name: rec.name || '', date: rec.date || '',
     size: rec.size || 0, data: rec.data });
 }
-// vb-meta 1.1.3 END
+// vb-meta 1.1.4 END
